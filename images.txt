@@ -4,7 +4,7 @@ elleflorio/svn-server:latest
 linuxserver/qbittorrent:latest
 linuxserver/jellyfin:latest
 linuxserver/radarr:latest
-fallenbagel/jellyseerr:2.3.7
+fallenbagel/jellyseerr:2.7.3
 fallenbagel/jellyseerr:latest
 linuxserver/prowlarr:latest
 linuxserver/heimdall:latest
