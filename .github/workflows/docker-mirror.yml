@@ -1,0 +1,184 @@
+name: Docker Mirror
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+# 同一个分支只跑一份,避免两次 run 抢同一批镜像/同一个 tag
+concurrency:
+  group: docker-mirror-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ALIYUN_REGISTRY: ${{ secrets.ALIYUN_REGISTRY }}
+  ALIYUN_NAME_SPACE: ${{ secrets.ALIYUN_NAME_SPACE }}
+  ALIYUN_REGISTRY_USER: ${{ secrets.ALIYUN_REGISTRY_USER }}
+  ALIYUN_REGISTRY_PASSWORD: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+  # 本地剩余空间低于这个值就先清 Docker,再继续下一张
+  MIN_FREE_MB: "4096"
+  # 目标仓库里已存在的 tag 直接跳过,适合把这份列表当"同步清单"长期跑
+  SKIP_EXISTING: "false"
+
+jobs:
+  mirror:
+    name: Mirror
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Show storage layout
+        run: |
+          echo "== / 可写多少 =="
+          df -hT /
+          echo "== Docker 用的是哪个存储 =="
+          docker info --format 'driver={{.Driver}} root={{.DockerRootDir}}'
+          # 如果下面这个目录很大,说明镜像层落在 / 上,而不是 /var/lib/docker
+          sudo du -sh /var/lib/docker /var/lib/containerd 2>/dev/null || true
+
+      # 只删这个 job 用不到的东西,不碰 /var/lib/docker,也不做 LVM 重排
+      - name: Reclaim preinstalled toolchains
+        run: |
+          sudo rm -rf /usr/share/dotnet \
+                      /usr/local/lib/android \
+                      /opt/ghc \
+                      /usr/local/share/boost \
+                      /opt/hostedtoolcache
+          sudo apt-get clean
+          df -hT /
+
+      # 空间闸门:一旦 / 满了,Worker 连错误日志都写不进去,你也看不到任何 step 输出。
+      # 所以在还有空间的时候就主动失败,把数字留在 annotation 里。
+      - name: Disk gate
+        run: |
+          avail=$(df -Pm / | awk 'NR==2 {print $4}')
+          echo "free on /: ${avail}MB"
+          if [ "$avail" -lt 3000 ]; then
+            docker system prune -af >/dev/null 2>&1 || true
+            docker builder prune -af >/dev/null 2>&1 || true
+            avail=$(df -Pm / | awk 'NR==2 {print $4}')
+            echo "after prune: ${avail}MB"
+          fi
+          if [ "$avail" -lt 1500 ]; then
+            echo "::error::only ${avail}MB free on / before mirroring - aborting early so the log survives"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup buildx (用于 imagetools 远程复制)
+        uses: docker/setup-buildx-action@v3
+
+      - name: Mirror images
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          free_mb() { df -Pm / | awk 'NR==2 {print $4}'; }
+
+          # 防止有人删掉 job 级 env 之后 set -u 直接炸
+          MIN_FREE_MB="${MIN_FREE_MB:-4096}"
+          SKIP_EXISTING="${SKIP_EXISTING:-false}"
+
+          echo "$ALIYUN_REGISTRY_PASSWORD" \
+            | docker login -u "$ALIYUN_REGISTRY_USER" --password-stdin "$ALIYUN_REGISTRY" \
+            || { echo "::error::aliyun docker login failed"; exit 1; }
+
+          # 源里有 Docker Hub 镜像、或者经常遇到 429 时,建议把 Hub 账号也登录上
+          # if [ -n "${DOCKERHUB_USER:-}" ]; then
+          #   echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USER" --password-stdin docker.io
+          # fi
+
+          # ---------- 解析 images.txt 的一行 ----------
+          # 支持:  nginx:1.25   docker.io/library/nginx:1.25   repo@sha256:...   --platform linux/arm64 nginx:1.25
+          parse() {
+            PLATFORM=""; PULL_SRC=""; SRC=""; TAG=""; NAME=""; NS=""
+            local l="${1%%#*}"
+            l="$(printf '%s' "$l" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            [ -z "$l" ] && return 1
+            # shellcheck disable=SC2086
+            set -- $l
+            while [ $# -gt 0 ]; do
+              case "$1" in
+                --platform=*) PLATFORM="${1#*=}"; shift ;;
+                --platform)   PLATFORM="${2:-}"; shift; shift ;;
+                *)            SRC="$1"; shift ;;
+              esac
+            done
+            [ -n "$SRC" ] || return 1
+            PULL_SRC="$SRC"
+            SRC="${SRC%%@*}"                       # 去掉 @sha256:...
+            TAG="${SRC##*/}"                       # name:tag
+            NAME="${TAG%%:*}"                      # name
+            NS="$(printf '%s' "$SRC" | awk -F'/' 'NF==3{print $2} NF==2{print $1}')"
+            return 0
+          }
+
+          mapfile -t LINES < <(grep -v '^[[:space:]]*#' images.txt | sed '/^[[:space:]]*$/d')
+          echo "images to mirror: ${#LINES[@]}"
+
+          # ---------- 第一遍:找出「不同命名空间、同名镜像」 ----------
+          declare -A owner=() seen=() dup=()
+          for raw in "${LINES[@]}"; do
+            parse "$raw" || continue
+            # 空命名空间用 "-" 占位,否则 nginx 和 kasmweb/nginx 会被当成同一个
+            if [ -n "${seen[$NAME]:-}" ] && [ "${owner[$NAME]}" != "${NS:--}" ]; then
+              dup[$NAME]=1
+            fi
+            seen[$NAME]=1
+            owner[$NAME]="${NS:--}"
+          done
+          echo "duplicated names: ${!dup[*]:-none}"
+
+          # ---------- 第二遍:搬运 ----------
+          rc=0
+          for raw in "${LINES[@]}"; do
+            parse "$raw" || continue
+
+            prefix=""
+            [ -n "$PLATFORM" ] && prefix="${PLATFORM//\//_}_"
+            ns_prefix=""
+            [ -n "${dup[$NAME]:-}" ] && [ -n "$NS" ] && ns_prefix="${NS}_"
+
+            new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${prefix}${ns_prefix}${TAG}"
+            echo "::group::${SRC} -> ${new_image}"
+
+            if [ -z "$PLATFORM" ]; then
+              # 远程复制:层不落盘,多架构 manifest 也一起保留
+              if [ "$SKIP_EXISTING" = "true" ] && docker buildx imagetools inspect "$new_image" >/dev/null 2>&1; then
+                echo "skip, already exists: $new_image"
+              else
+                docker buildx imagetools create -t "$new_image" "$PULL_SRC" || rc=1
+              fi
+            else
+              # 指定单架构:必须本地 pull,推完立刻删
+              if [ "$(free_mb)" -lt "$MIN_FREE_MB" ]; then
+                echo "free < ${MIN_FREE_MB}MB, pruning docker"
+                docker system prune -af >/dev/null 2>&1 || true
+                docker builder prune -af >/dev/null 2>&1 || true
+              fi
+              # 空间真不够就停在这里,别让它把 / 撑爆、连带日志一起丢
+              if [ "$(free_mb)" -lt 1500 ]; then
+                echo "::error::only $(free_mb)MB free, stopping before $PULL_SRC"
+                rc=1
+                echo "::endgroup::"
+                break
+              fi
+              if docker pull -q --platform "$PLATFORM" "$PULL_SRC"; then
+                docker tag "$PULL_SRC" "$new_image"
+                docker push -q "$new_image" || rc=1
+                docker rmi "$new_image" >/dev/null 2>&1 || true
+                docker rmi "$PULL_SRC" >/dev/null 2>&1 || true
+              else
+                echo "::warning::pull failed: $PULL_SRC"
+                rc=1
+              fi
+            fi
+
+            docker image prune -f >/dev/null 2>&1 || true
+            echo "free on /: $(free_mb)MB"
+            echo "::endgroup::"
+          done
+
+          df -hT /
+          exit $rc
