@@ -1,3 +1,4 @@
+ghcr.io/seerr-team/seerr:latest
 deluan/navidrome:latest
 linuxserver/jackett:latest
 elleflorio/svn-server:latest
