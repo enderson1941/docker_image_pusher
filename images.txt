@@ -1,3 +1,4 @@
+ghcr.io/immich-app/postgres:19-vectorchord1.5.0-upgrade
 ghcr.io/seerr-team/seerr:latest
 deluan/navidrome:latest
 linuxserver/jackett:latest
